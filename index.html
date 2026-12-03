@@ -263,6 +263,9 @@
 .sms-fields input,.sms-fields select{box-sizing:border-box;width:100%;min-width:0;font-size:1rem}
 .sms-entry input[type=checkbox]{width:1.2rem;height:1.2rem;vertical-align:middle}
 #sms-save:disabled{opacity:.55}
+.sms-range{border:1px solid #d5e0d8;border-radius:.65rem;margin:0 0 1rem;padding:.65rem;min-width:0}
+.sms-range p{margin:.25rem 0;color:#34493f}
+.sms-flag{font-weight:600;color:#72561c}
 </style>
 </head>
 <body>
@@ -373,6 +376,13 @@
     <div class="topbar"><span class="title">Import expense alerts</span><button type="button" class="icon-btn" id="sms-close" aria-label="Close import">✕</button></div>
     <div class="card-box">
       <p>Paste one debit alert per line or upload a plain-text (.txt) file. The messages are read on this device and aren’t saved.</p>
+      <fieldset class="sms-range"><legend>Alert dates</legend>
+        <p>Defaults to the last 7 days, including today. Clear both dates to review all dates.</p>
+        <div class="sms-fields">
+          <label class="field"><span class="label">From date</span><input type="date" id="sms-from"></label>
+          <label class="field"><span class="label">To date</span><input type="date" id="sms-to"></label>
+        </div>
+      </fieldset>
       <label class="field"><span class="label">Bank or card alerts</span><textarea rows="5" id="sms-text" placeholder="One message per line"></textarea></label>
       <label class="field"><span class="label">Upload a .txt file</span><input type="file" id="sms-file" accept=".txt,text/plain"></label>
       <button type="button" class="btn-primary" id="sms-review">Review alerts</button>
@@ -1833,7 +1843,10 @@ function smsDate(s,year=new Date().getFullYear()){
   if(mon){
     const month='jan feb mar apr may jun jul aug sep oct nov dec'.split(' ').indexOf(mon[2].toLowerCase())+1;
     const yyyy=mon[3]?(mon[3].length===2?'20'+mon[3]:mon[3]):String(year);
-    return smsISO(yyyy+'-'+String(month).padStart(2,'0')+'-'+mon[1].padStart(2,'0'));
+    const md=String(month).padStart(2,'0')+'-'+mon[1].padStart(2,'0');
+    const now=new Date();
+    const todayMD=String(now.getMonth()+1).padStart(2,'0')+'-'+String(now.getDate()).padStart(2,'0');
+    return smsISO(!mon[3]&&year===now.getFullYear()&&md>todayMD?(year-1)+'-'+md:yyyy+'-'+md);
   }
   const m=s.match(/\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\b|\b(\d{1,2})[-/.](\d{1,2})[-/.](\d{4}|\d{2})(?!\d)/);
   if(!m)return '';
@@ -1881,6 +1894,29 @@ const smsStatus=document.getElementById('sms-status');
 const smsRowsEl=document.getElementById('sms-rows');
 const smsSave=document.getElementById('sms-save');
 let smsRows=[];
+
+const smsFrom=document.getElementById('sms-from');
+const smsTo=document.getElementById('sms-to');
+let smsReviewVersion=0;
+{
+  const from=new Date();from.setDate(from.getDate()-6);
+  smsFrom.value=[from.getFullYear(),String(from.getMonth()+1).padStart(2,'0'),String(from.getDate()).padStart(2,'0')].join('-');
+  smsTo.value=todayISO();
+}
+function isSMSDateInRange(date,from,to){
+  return !!smsISO(date)&&(!from||date>=from)&&(!to||date<=to);
+}
+function looksLikeSavedSMS(row, txns){
+  return txns.some(t=>t.date===row.date&&Math.round((Number(t.amount)||0)*100)===Math.round(Number(row.amount)*100));
+}
+async function smsReferenceKey(parsed, raw){
+  const ref=raw.match(/\b(?:with\s+ref(?:erence)?(?:\s+no\.?)?|(?:UTR|RRN)\s*(?:no\.?)?|for\s+UPI)\s*[:#-]?\s*(\d{8,24})\b/i)?.[1];
+  if(!ref||!globalThis.crypto?.subtle)return '';
+  const src=['paisa-sms-v1', parsed.brand.toUpperCase(), parsed.mode, parsed.last4, ref].join('|');
+  const bytes=await crypto.subtle.digest('SHA-256',new TextEncoder().encode(src));
+  return Array.from(new Uint8Array(bytes),n=>n.toString(16).padStart(2,'0')).join('');
+}
+
 function smsAccountNote(row){return row.last4&&['Bank','UPI'].includes(row.mode)?(row.brand?row.brand+' ':'')+'account ending '+row.last4:'';}
 function smsMatchCard(last4, brand){
   const cards=last4?DB.cards.filter(c=>String(c.last4??'').trim()===last4):[];
@@ -1905,6 +1941,7 @@ function drawSMSRows(){
     check.onchange=()=>{row.keep=check.checked;syncSMSSave();};
     include.append(check,document.createTextNode(' Include alert '+row.line));card.append(include);
     if(smsAccountNote(row)){const source=document.createElement('p');source.className='label';source.textContent=smsAccountNote(row);card.append(source);}
+    if(row.maybe||!row.date){const warning=document.createElement('p');warning.className='sms-flag';warning.textContent=row.maybe?'Same amount and date as an existing expense. Select only if it is a separate payment.':'No date found. Enter the date before selecting this alert.';card.append(warning);}
     const fields=document.createElement('div');fields.className='sms-fields';
     for(const [label,kind,field] of [['Amount (₹)','number','amount'],['Date','date','date']]){
       const wrap=document.createElement('label');wrap.className='field';
@@ -1928,35 +1965,63 @@ function syncSMSSave(){
   smsSave.disabled=!n;
   smsSave.textContent=n?'Save '+n+' selected '+(n===1?'expense':'expenses'):'Select expenses to save';
 }
-function clearSMSRows(){smsRows=[];smsRowsEl.replaceChildren();smsSave.hidden=true;smsStatus.textContent='';}
-function reviewSMS(){
+function clearSMSRows(){smsReviewVersion++;smsRows=[];smsRowsEl.replaceChildren();smsSave.hidden=true;smsStatus.textContent='';}
+
+async function reviewSMS(){
   clearSMSRows();
-  const text=smsBox.value;
+  const run=smsReviewVersion, text=smsBox.value, from=smsFrom.value, to=smsTo.value;
+  if(from&&to&&from>to){smsStatus.textContent='The From date must be on or before the To date.';return;}
   if(text.length>200000){smsStatus.textContent='This batch is too large. Split it into smaller batches.';return;}
   const lines=text.split(/\r?\n/).map((s,i)=>({s:s.trim(),line:i+1})).filter(r=>r.s);
   if(!lines.length||lines.length>100){smsStatus.textContent='Paste or upload 1–100 alerts, one per line.';return;}
-  let duplicate=0;const skipped=[];const seen=new Set();
+  let duplicate=0,outside=0,undated=0,possible=0;
+  const skipped=[],rows=[],seen=new Set(),keysThisBatch=new Set();
+  const savedKeys=new Set(DB.transactions.map(t=>t.smsImportKey).filter(Boolean));
   for(const {s,line} of lines){
     const parsed=parseDebitSMS(s);
     if(!parsed){skipped.push(line);continue;}
+    if(parsed.date&&!isSMSDateInRange(parsed.date,from,to)){outside++;continue;}
     const key=s.replace(/\s+/g,' ').toLowerCase();
     if(seen.has(key)){duplicate++;continue;}seen.add(key);
-    smsRows.push({...parsed,line,cardId:smsMatchCard(parsed.last4,parsed.brand),category:'',keep:true});
+    const refKey=await smsReferenceKey(parsed,s).catch(()=> '');
+    if(run!==smsReviewVersion)return;
+    if(refKey&&(savedKeys.has(refKey)||keysThisBatch.has(refKey))){duplicate++;continue;}
+    if(refKey)keysThisBatch.add(refKey);
+    const maybe=!!parsed.date&&looksLikeSavedSMS(parsed,DB.transactions);
+    if(!parsed.date)undated++; if(maybe)possible++;
+    rows.push({...parsed,line,cardId:smsMatchCard(parsed.last4,parsed.brand),category:'',keep:!!parsed.date&&!maybe,refKey,maybe});
   }
-  smsStatus.textContent=smsRows.length+' ready for review.'+
+  if(run!==smsReviewVersion)return;
+  smsRows=rows;
+  smsStatus.textContent=rows.length+' ready for review.'+
+    (outside?' '+outside+' outside the date range skipped.':'')+
     (skipped.length?' Not recognized as a debit, or amount ambiguous, on line(s) '+skipped.join(', ')+'.':'')+
-    (duplicate?' '+duplicate+' repeat(s) in this batch skipped.':'');
+    (duplicate?' '+duplicate+' duplicate(s) skipped.':'')+
+    (undated?' '+undated+' without a date left unselected.':'')+
+    (possible?' '+possible+' possible duplicate(s) left unselected.':'');
   drawSMSRows();
 }
 function saveSMSRows(){
   const selected=smsRows.filter(r=>r.keep);
   if(!selected.length)return;
-  const invalid=selected.find(r=>smsMoney(r.amount)===null||!smsISO(r.date)||!DB.categories.includes(r.category)||
+  const invalid=selected.find(r=>smsMoney(r.amount)===null||!isSMSDateInRange(r.date,smsFrom.value,smsTo.value)||!DB.categories.includes(r.category)||
     !['Card','Cash','UPI','Bank'].includes(r.mode)||(r.mode==='Card'&&!DB.cards.some(c=>c.id===r.cardId)));
-  if(invalid){smsStatus.textContent='Check the amount, date, category and payment details on alert '+invalid.line+'.';return;}
+  if(invalid){smsStatus.textContent='Check that the date is in range and the amount, category and payment details are correct on alert '+invalid.line+'.';return;}
+  let latest;
+  try{
+    const raw=localStorage.getItem(STORAGE_KEY);
+    latest=raw?JSON.parse(raw):DB;
+    if(!latest||!Array.isArray(latest.transactions)||!Array.isArray(latest.cards)||!Array.isArray(latest.categories))throw new Error();
+  }catch{smsStatus.textContent='Could not read your saved expenses. Nothing was changed.';return;}
+  if(selected.some(r=>!latest.categories.includes(r.category)||(r.mode==='Card'&&!latest.cards.some(c=>c.id===r.cardId)))){
+    DB=latest;smsStatus.textContent='Cards or categories changed. Tap Review alerts again.';return;
+  }
+  if(selected.some(r=>r.refKey&&latest.transactions.some(t=>t.smsImportKey===r.refKey))){
+    DB=latest;smsStatus.textContent='An alert was already saved. Tap Review alerts again before saving.';return;
+  }
   const txns=selected.map(r=>({id:uid(),amount:smsMoney(r.amount),date:r.date,category:r.category,
-    mode:r.mode,cardId:r.mode==='Card'?r.cardId:null,note:smsAccountNote(r)}));
-  const candidate={...DB,transactions:DB.transactions.concat(txns)};
+    mode:r.mode,cardId:r.mode==='Card'?r.cardId:null,note:smsAccountNote(r),...(r.refKey?{smsImportKey:r.refKey}:{})}));
+  const candidate={...latest,transactions:latest.transactions.concat(txns)};
   try{localStorage.setItem(STORAGE_KEY,JSON.stringify(candidate));}
   catch{smsStatus.textContent='Could not save to this device. Your existing transactions were not changed.';return;}
   DB=candidate;
@@ -1998,6 +2063,9 @@ document.getElementById('sms-close').onclick=()=>{
 document.getElementById('sms-review').onclick=reviewSMS;
 smsSave.onclick=saveSMSRows;
 smsBox.oninput=clearSMSRows;
+for(const control of [smsFrom,smsTo]){
+  control.onchange=()=>{clearSMSRows();if(smsBox.value.trim())smsStatus.textContent='Date range changed. Tap Review alerts.';};
+}
 smsFile.onchange=async()=>{
   const file=smsFile.files[0];if(!file)return;
   if(file.size>200000){smsStatus.textContent='Choose a smaller plain-text file (up to 200 KB).';return;}
