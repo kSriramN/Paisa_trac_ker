@@ -251,6 +251,19 @@
   .stmt-summary{font-size:12px;color:var(--muted);margin-bottom:10px;}
   .stmt-summary b{color:var(--ink);}
 </style>
+
+<style>
+#screen-sms-import p{font-size:1rem;line-height:1.4}
+#screen-sms-import textarea{box-sizing:border-box;width:100%;font:inherit;min-height:7rem;padding:.6rem;border:1px solid #bbb;border-radius:.55rem}
+#screen-sms-import [hidden],#sms-single-review[hidden]{display:none!important}
+#sms-example,#sms-open{margin-top:.75rem}
+.sms-entry{background:#fff;padding:.85rem;border:1px solid #d5e0d8;border-radius:.65rem;margin-bottom:.75rem}
+.sms-fields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:.45rem .7rem;margin-top:.65rem}
+.sms-fields .field{min-width:0;margin-bottom:.35rem}
+.sms-fields input,.sms-fields select{box-sizing:border-box;width:100%;min-width:0;font-size:1rem}
+.sms-entry input[type=checkbox]{width:1.2rem;height:1.2rem;vertical-align:middle}
+#sms-save:disabled{opacity:.55}
+</style>
 </head>
 <body>
 
@@ -311,6 +324,7 @@
       <span class="icon-btn" onclick="resetAddForm(); goTo('screen-dashboard')">✕</span>
     </div>
 
+    <div id="sms-single-review" class="alert-banner alert-neutral" role="status" hidden></div>
     <div class="field" id="f-amount">
       <div class="label">Amount</div>
       <input type="number" id="in-amount" placeholder="0.00" step="0.01" min="0" oninput="updateAdvisorBanner()">
@@ -336,6 +350,7 @@
         <div class="chip selected" data-mode="UPI">UPI</div>
         <div class="chip" data-mode="Cash">Cash</div>
         <div class="chip" data-mode="Card">Card</div>
+        <div class="chip" data-mode="Bank">Bank account</div>
       </div>
     </div>
 
@@ -350,9 +365,23 @@
     </div>
 
     <button class="btn-primary" onclick="saveTransaction()">Save transaction</button>
+    <button type="button" class="btn-secondary" id="sms-open">Import SMS alerts</button>
     <button class="btn-danger" id="btn-delete-txn" style="display:none;" onclick="deleteTransaction()">Delete transaction</button>
   </div>
 
+  <div class="screen" id="screen-sms-import">
+    <div class="topbar"><span class="title">Import expense alerts</span><button type="button" class="icon-btn" id="sms-close" aria-label="Close import">✕</button></div>
+    <div class="card-box">
+      <p>Paste one debit alert per line or upload a plain-text (.txt) file. The messages are read on this device and aren’t saved.</p>
+      <label class="field"><span class="label">Bank or card alerts</span><textarea rows="5" id="sms-text" placeholder="One message per line"></textarea></label>
+      <label class="field"><span class="label">Upload a .txt file</span><input type="file" id="sms-file" accept=".txt,text/plain"></label>
+      <button type="button" class="btn-primary" id="sms-review">Review alerts</button>
+      <button type="button" class="btn-secondary" id="sms-example">Load sample alerts</button>
+    </div>
+    <p id="sms-status" role="status" aria-live="polite"></p>
+    <div id="sms-rows"></div>
+    <button type="button" class="btn-primary" id="sms-save" hidden></button>
+  </div>
   <!-- CARDS REFERENCE -->
   <div class="screen" id="screen-cards">
     <div class="topbar">
@@ -880,6 +909,7 @@ function updateAdvisorBanner(){
 }
 
 function resetAddForm(){
+  document.getElementById('sms-single-review').hidden = true;
   editingTxnId = null;
   selectedMode = 'UPI';
   document.getElementById('add-title').textContent = 'Add Transaction';
@@ -895,6 +925,7 @@ function resetAddForm(){
 }
 
 function openEditTxn(txn){
+  document.getElementById('sms-single-review').hidden = true;
   editingTxnId = txn.id;
   selectedMode = txn.mode;
   document.getElementById('add-title').textContent = 'Edit Transaction';
@@ -946,6 +977,9 @@ function saveTransaction(){
   if(!amount || amount <= 0){ setFieldError('f-amount'); ok = false; }
   if(!category){ setFieldError('f-category'); ok = false; }
   if(!ok) return;
+  if(!document.getElementById('sms-single-review').hidden && (!selectedMode || (selectedMode==='Card'&&!cardId))){
+    showToast('Choose the payment mode or card before saving');return;
+  }
 
   if(editingTxnId){
     const t = DB.transactions.find(t=>t.id===editingTxnId);
@@ -1781,6 +1815,205 @@ if('serviceWorker' in navigator){
     navigator.serviceWorker.register('sw.js').catch(err => console.error('SW registration failed', err));
   });
 }
+
+const SMS_AMOUNT = /(?:₹|INR\b|Rs\.?)\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)(?![\d,]|\.\d)/gi;
+function smsMoney(raw){
+  const s=String(raw??'').trim();
+  if(!/^(?:\d+|\d{1,3}(?:,\d{3})+|\d{1,2}(?:,\d{2})+,\d{3})(?:\.\d{1,2})?$/.test(s))return null;
+  const n=Number(s.replace(/,/g,''));
+  return Number.isFinite(n)&&n>0&&n<=100000000?n:null;
+}
+function smsISO(s){
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(s)||s.slice(0,4)<'1900')return '';
+  const d=new Date(s+'T00:00:00Z');
+  return Number.isFinite(+d)&&d.toISOString().slice(0,10)===s?s:'';
+}
+function smsDate(s,year=new Date().getFullYear()){
+  const mon=s.match(/\b(\d{1,2})[-\s]+(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)(?:[-\s]+(\d{4}|\d{2})(?![\d:]))?\b/i);
+  if(mon){
+    const month='jan feb mar apr may jun jul aug sep oct nov dec'.split(' ').indexOf(mon[2].toLowerCase())+1;
+    const yyyy=mon[3]?(mon[3].length===2?'20'+mon[3]:mon[3]):String(year);
+    return smsISO(yyyy+'-'+String(month).padStart(2,'0')+'-'+mon[1].padStart(2,'0'));
+  }
+  const m=s.match(/\b(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})\b|\b(\d{1,2})[-/.](\d{1,2})[-/.](\d{4}|\d{2})(?!\d)/);
+  if(!m)return '';
+  if(m[1])return smsISO(m[1]+'-'+m[2].padStart(2,'0')+'-'+m[3].padStart(2,'0'));
+  return smsISO((m[6].length===2?'20'+m[6]:m[6])+'-'+m[5].padStart(2,'0')+'-'+m[4].padStart(2,'0'));
+}
+function parseDebitSMS(raw){
+  const text=raw.trim().replace(/\s+/g,' ');
+  const event=text.split(/\b(?:available\s+(?:bal(?:ance)?|limit)|avl\.?\s*bal(?:ance)?|remaining\s+limit|current\s+balance|total\s+balance)\b/i)[0];
+  const debit=/\b(?:debited|spent|charged|withdrawn|paid|purchase(?:d)?)\b/i;
+  const notExpense=/\b(?:OTP|one.time password|credited|refunded|refund of|reversed|declined|failed|unsuccessful|due date|payment due|minimum due|payment received|bill payment|not debited|not spent|not charged|not paid)\b/i;
+  if(!debit.test(event)||notExpense.test(event))return null;
+  const amounts=Array.from(event.matchAll(SMS_AMOUNT));
+  if(amounts.length!==1)return null;
+  const amount=smsMoney(amounts[0][1]); if(amount===null)return null;
+  const card=event.match(/\bcard\b.{0,26}?(?:ending(?:\s+(?:in|with))?\s*[:.-]?\s*|[x*•]{1,16}\s*)(\d{4})(?!\d)/i) ||
+    event.match(/\bcard\s+(\d{4})(?!\d)/i);
+  const superCard=event.match(/\bSuperCard\s+(?:[x*•]+\s*)?(\d{4})(?!\d)/i);
+  const bank=event.match(/\b(?:from|your)\s+(?:(HSBC)\s+)?(?:account|a\/c)\s*[:.-]?\s*(?:[x*•]+\s*)(\d{4})(?!\d)/i);
+  const mode=card||superCard||/\b(?:credit|debit)\s+card\b/i.test(event)?'Card':
+    /\b(?:ATM|cash withdrawal)\b/i.test(event)?'Cash':/\bUPI\b/i.test(event)?'UPI':bank?'Bank':'';
+  return {amount,date:smsDate(event),last4:card?.[1]??superCard?.[1]??bank?.[2]??'',mode,brand:superCard?'SuperMoney':bank?.[1]??''};
+}
+function parseExpenseFragment(hash){
+  if(!hash.startsWith('#expense?')||hash.length>320)return null;
+  const p=new URLSearchParams(hash.slice(9));
+  if(['amount','last4','mode','date'].some(k=>p.getAll(k).length>1))return null;
+  const amount=smsMoney(p.get('amount'));if(amount===null)return null;
+  const last4=p.get('last4')??'';
+  const mode=p.get('mode')??(last4?'Card':'');
+  if(last4&&!/^\d{4}$/.test(last4))return null;
+  if(!['','Card','UPI','Cash','Bank'].includes(mode)||(last4&&!['Card','Bank','UPI'].includes(mode)))return null;
+  const brand=p.get('brand')??'';
+  if(brand&&!['HSBC','SuperMoney'].includes(brand))return null;
+  const rawDate=p.get('date')??''; const date=smsISO(rawDate);
+  if(rawDate&&!date)return null;
+  return {amount,last4,mode,date,brand};
+}
+if(typeof module!=='undefined'&&module.exports)module.exports={smsMoney,smsDate,parseDebitSMS,parseExpenseFragment};
+
+
+const smsBox=document.getElementById('sms-text');
+const smsFile=document.getElementById('sms-file');
+const smsStatus=document.getElementById('sms-status');
+const smsRowsEl=document.getElementById('sms-rows');
+const smsSave=document.getElementById('sms-save');
+let smsRows=[];
+function smsAccountNote(row){return row.last4&&['Bank','UPI'].includes(row.mode)?(row.brand?row.brand+' ':'')+'account ending '+row.last4:'';}
+function smsMatchCard(last4, brand){
+  const cards=last4?DB.cards.filter(c=>String(c.last4??'').trim()===last4):[];
+  if(cards.length===1)return cards[0].id;
+  const known=brand==='SuperMoney'?DB.cards.filter(c=>c.name==='SuperMoney'&&!c.last4):[];
+  return cards.length===0&&known.length===1?known[0].id:'';
+}
+function smsSelect(label, items, selected, cb){
+  const wrap=document.createElement('label');wrap.className='field';
+  const tag=document.createElement('span');tag.className='label';tag.textContent=label;wrap.append(tag);
+  const sel=document.createElement('select');
+  items.forEach(([id,name])=>sel.add(new Option(name,id)));
+  sel.value=selected;sel.addEventListener('change',()=>cb(sel.value));wrap.append(sel);return wrap;
+}
+function drawSMSRows(){
+  smsRowsEl.replaceChildren();
+  smsRows.forEach((row,i)=>{
+    const card=document.createElement('div');card.className='field';
+    styleSMSRow(card);
+    const include=document.createElement('label');
+    const check=document.createElement('input');check.type='checkbox';check.checked=row.keep;
+    check.onchange=()=>{row.keep=check.checked;syncSMSSave();};
+    include.append(check,document.createTextNode(' Include alert '+row.line));card.append(include);
+    if(smsAccountNote(row)){const source=document.createElement('p');source.className='label';source.textContent=smsAccountNote(row);card.append(source);}
+    const fields=document.createElement('div');fields.className='sms-fields';
+    for(const [label,kind,field] of [['Amount (₹)','number','amount'],['Date','date','date']]){
+      const wrap=document.createElement('label');wrap.className='field';
+      const caption=document.createElement('span');caption.className='label';caption.textContent=label;
+      const input=document.createElement('input');input.type=kind;input.value=row[field];
+      if(kind==='number'){input.step='0.01';input.inputMode='decimal';input.min='0.01';}
+      input.oninput=()=>{row[field]=input.value;};wrap.append(caption,input);fields.append(wrap);
+    }
+    fields.append(smsSelect('Payment mode',[['','Choose…'],['Card','Card'],['UPI','UPI'],['Cash','Cash'],['Bank','Bank account']],row.mode,value=>{row.mode=value;toggleCard();}));
+    const cardChoice=smsSelect(row.last4?'Card (ends '+row.last4+')':'Card',[['','Choose card…'],...DB.cards.map(c=>[c.id,c.name])],row.cardId,value=>{row.cardId=value;});
+    const toggleCard=()=>{cardChoice.hidden=row.mode!=='Card';};toggleCard();fields.append(cardChoice);
+    fields.append(smsSelect('Category',[['','Choose category…'],...DB.categories.map(c=>[c,c])],row.category,value=>{row.category=value;}));
+    card.append(fields);smsRowsEl.append(card);
+  });
+  syncSMSSave();
+}
+function styleSMSRow(card){card.classList.add('sms-entry');}
+function syncSMSSave(){
+  const n=smsRows.filter(r=>r.keep).length;
+  smsSave.hidden=!smsRows.length;
+  smsSave.disabled=!n;
+  smsSave.textContent=n?'Save '+n+' selected '+(n===1?'expense':'expenses'):'Select expenses to save';
+}
+function clearSMSRows(){smsRows=[];smsRowsEl.replaceChildren();smsSave.hidden=true;smsStatus.textContent='';}
+function reviewSMS(){
+  clearSMSRows();
+  const text=smsBox.value;
+  if(text.length>200000){smsStatus.textContent='This batch is too large. Split it into smaller batches.';return;}
+  const lines=text.split(/\r?\n/).map((s,i)=>({s:s.trim(),line:i+1})).filter(r=>r.s);
+  if(!lines.length||lines.length>100){smsStatus.textContent='Paste or upload 1–100 alerts, one per line.';return;}
+  let duplicate=0;const skipped=[];const seen=new Set();
+  for(const {s,line} of lines){
+    const parsed=parseDebitSMS(s);
+    if(!parsed){skipped.push(line);continue;}
+    const key=s.replace(/\s+/g,' ').toLowerCase();
+    if(seen.has(key)){duplicate++;continue;}seen.add(key);
+    smsRows.push({...parsed,line,cardId:smsMatchCard(parsed.last4,parsed.brand),category:'',keep:true});
+  }
+  smsStatus.textContent=smsRows.length+' ready for review.'+
+    (skipped.length?' Not recognized as a debit, or amount ambiguous, on line(s) '+skipped.join(', ')+'.':'')+
+    (duplicate?' '+duplicate+' repeat(s) in this batch skipped.':'');
+  drawSMSRows();
+}
+function saveSMSRows(){
+  const selected=smsRows.filter(r=>r.keep);
+  if(!selected.length)return;
+  const invalid=selected.find(r=>smsMoney(r.amount)===null||!smsISO(r.date)||!DB.categories.includes(r.category)||
+    !['Card','Cash','UPI','Bank'].includes(r.mode)||(r.mode==='Card'&&!DB.cards.some(c=>c.id===r.cardId)));
+  if(invalid){smsStatus.textContent='Check the amount, date, category and payment details on alert '+invalid.line+'.';return;}
+  const txns=selected.map(r=>({id:uid(),amount:smsMoney(r.amount),date:r.date,category:r.category,
+    mode:r.mode,cardId:r.mode==='Card'?r.cardId:null,note:smsAccountNote(r)}));
+  const candidate={...DB,transactions:DB.transactions.concat(txns)};
+  try{localStorage.setItem(STORAGE_KEY,JSON.stringify(candidate));}
+  catch{smsStatus.textContent='Could not save to this device. Your existing transactions were not changed.';return;}
+  DB=candidate;
+  smsBox.value='';smsFile.value='';clearSMSRows();
+  navClick(document.querySelector('.navitem[data-screen="screen-dashboard"]'));
+  showToast('Saved '+txns.length+' '+(txns.length===1?'expense':'expenses'));
+}
+function openExpenseFromShortcut(){
+  if(!location.hash.startsWith('#expense?'))return;
+  const details=parseExpenseFragment(location.hash);
+  history.replaceState(history.state,'',location.pathname+location.search);
+  if(!details){showToast('Could not read expense link');return;}
+  const target=document.querySelector('.navitem[data-screen="screen-add"]');
+  navClick(target);
+  document.getElementById('sample-review')?.setAttribute('hidden','');
+  const banner=document.getElementById('sms-single-review');
+  banner.hidden=false;
+  document.getElementById('in-amount').value=details.amount;
+  document.getElementById('in-category').value='';
+  if(details.date)document.getElementById('in-date').value=details.date;
+  if(details.mode&&['Card','UPI','Cash','Bank'].includes(details.mode)){
+    document.querySelector('#mode-chips [data-mode="'+details.mode+'"]').click();
+  }else{
+    selectedMode='';
+    document.querySelectorAll('#mode-chips .chip').forEach(c=>c.classList.remove('selected'));
+  }
+  if(details.mode==='Card'){
+    document.getElementById('in-card').value=smsMatchCard(details.last4,details.brand);
+    banner.textContent=details.last4?'Review before saving. Card ends '+details.last4+'. Choose a category.':'Review before saving. Choose the card and category.';
+  }else banner.textContent='Review before saving. Check the payment mode and choose a category.';
+  document.getElementById('in-note').value=smsAccountNote(details);
+  updateAdvisorBanner();
+}
+document.getElementById('sms-open').onclick=()=>goTo('screen-sms-import');
+document.getElementById('sms-close').onclick=()=>{
+  smsBox.value='';smsFile.value='';clearSMSRows();
+  navClick(document.querySelector('.navitem[data-screen="screen-add"]'));
+};
+document.getElementById('sms-review').onclick=reviewSMS;
+smsSave.onclick=saveSMSRows;
+smsBox.oninput=clearSMSRows;
+smsFile.onchange=async()=>{
+  const file=smsFile.files[0];if(!file)return;
+  if(file.size>200000){smsStatus.textContent='Choose a smaller plain-text file (up to 200 KB).';return;}
+  try{smsBox.value=await file.text();reviewSMS();}
+  catch{smsStatus.textContent='Could not read this text file.';}
+  smsFile.value='';
+};
+document.getElementById('sms-example').onclick=()=>{
+  const day=new Date().toLocaleDateString('en-GB',{day:'2-digit',month:'short'}).replace(' ','-');
+  const yr=String(new Date().getFullYear()).slice(-2);
+  smsBox.value='INR 60.00 is paid from HSBC account XXXXXX1234 to Sample Person on '+day+'-'+yr+' with ref TEST-01.\nINR 72.00 is paid from HSBC account XXXXXX1234 to Sample Grocery Store on '+day+'-'+yr+' with ref TEST-02.\nYour SuperCard 5678 debited for INR 200.00 on '+day.replace('-',' ')+' 09:22 AM for UPI - TEST-03.';
+  reviewSMS();
+};
+window.addEventListener('hashchange',openExpenseFromShortcut);
+openExpenseFromShortcut();
+
 </script>
 
 </body>
