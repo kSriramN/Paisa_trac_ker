@@ -1,7 +1,7 @@
 // Paisa Tracker service worker
 // Bump this version string whenever index.html/manifest/icons change,
 // so returning users get the update instead of a stale cached copy.
-const CACHE_VERSION = 'paisa-tracker-v1';
+const CACHE_VERSION = 'paisa-tracker-v2';
 
 const APP_SHELL = [
   './',
